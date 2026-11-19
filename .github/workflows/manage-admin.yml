@@ -58,21 +58,20 @@ jobs:
                 "$BASE/$UID_IN?currentDocument.exists=false" \
                 -d '{"fields":{"name":{"stringValue":"teacher"}}}')
               case "$code" in
-                200) echo "✅ 登録しました: $UID_IN" ;;
+                200) echo "::notice::✅ 登録しました: $UID_IN" ;;
                 400|409) if jq -e '.error.status == "FAILED_PRECONDITION" or .error.status == "ALREADY_EXISTS"' /tmp/res.json >/dev/null; then
-                           echo "ℹ️ すでに登録されています: $UID_IN"
-                         else jq '.error' /tmp/res.json; exit 1; fi ;;
-                *) jq '.error' /tmp/res.json; exit 1 ;;
+                           echo "::notice::ℹ️ すでに登録されています: $UID_IN"
+                         else echo "::error::$(jq -c '.error' /tmp/res.json)"; exit 1; fi ;;
+                *) echo "::error::$(jq -c '.error' /tmp/res.json)"; exit 1 ;;
               esac ;;
             remove)
-              if ! list_uids | grep -qx "$UID_IN"; then echo "ℹ️ 登録されていません: $UID_IN"; exit 0; fi
+              if ! list_uids | grep -qx "$UID_IN"; then echo "::notice::ℹ️ 登録されていません: $UID_IN"; exit 0; fi
               if [ "$(list_uids | wc -l)" -le 1 ]; then
                 echo "::error::最後の 1 人は削除できません（管理者がいなくなるため）"; exit 1
               fi
               code=$(api -X DELETE "$BASE/$UID_IN")
-              [ "$code" = 200 ] || { jq '.error' /tmp/res.json; exit 1; }
-              echo "✅ 削除しました: $UID_IN" ;;
+              [ "$code" = 200 ] || { echo "::error::$(jq -c '.error' /tmp/res.json)"; exit 1; }
+              echo "::notice::✅ 削除しました: $UID_IN" ;;
             list)
-              echo "登録されている UID:"
-              list_uids | sed 's/^/  /' ;;
+              echo "::notice::登録されている UID（$(list_uids | wc -l) 人）: $(list_uids | paste -sd ' ' -)" ;;
           esac

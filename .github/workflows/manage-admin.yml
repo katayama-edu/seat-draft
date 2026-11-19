@@ -1,0 +1,78 @@
+name: Manage admin
+
+# 教員（admins）の登録・削除・一覧を、Firebase コンソールを開かずに行う。
+# リポジトリに書き込み権限がある人だけが実行できる。
+# 公開リポジトリではログが誰でも読めるので、UID 以外（名前など）は出力しない。
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: add（登録）/ remove（削除）/ list（一覧）
+        required: true
+        type: choice
+        options: [add, remove, list]
+      uid:
+        description: 先生の UID（管理画面の「管理者として登録されていません」に表示される英数字）。list のときは空欄
+        required: false
+        type: string
+
+concurrency: manage-admin
+
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate input
+        env:
+          ACTION: ${{ inputs.action }}
+          UID_IN: ${{ inputs.uid }}
+        run: |
+          if [ "$ACTION" != "list" ] && ! printf '%s' "$UID_IN" | grep -Eq '^[A-Za-z0-9]{20,128}$'; then
+            echo "::error::UID の形式が正しくありません（英数字 20〜128 文字）"
+            exit 1
+          fi
+          echo "PROJECT=$(jq -r .projects.prod .firebaserc)" >> "$GITHUB_ENV"
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Run
+        env:
+          ACTION: ${{ inputs.action }}
+          UID_IN: ${{ inputs.uid }}
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          BASE="https://firestore.googleapis.com/v1/projects/$PROJECT/databases/(default)/documents/admins"
+          api() { curl -sS -o /tmp/res.json -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$@"; }
+          list_uids() { api "$BASE?pageSize=300" >/dev/null; jq -r '.documents[]?.name | split("/") | last' /tmp/res.json; }
+
+          case "$ACTION" in
+            add)
+              code=$(api -X PATCH -H 'Content-Type: application/json' \
+                "$BASE/$UID_IN?currentDocument.exists=false" \
+                -d '{"fields":{"name":{"stringValue":"teacher"}}}')
+              case "$code" in
+                200) echo "✅ 登録しました: $UID_IN" ;;
+                400|409) if jq -e '.error.status == "FAILED_PRECONDITION" or .error.status == "ALREADY_EXISTS"' /tmp/res.json >/dev/null; then
+                           echo "ℹ️ すでに登録されています: $UID_IN"
+                         else jq '.error' /tmp/res.json; exit 1; fi ;;
+                *) jq '.error' /tmp/res.json; exit 1 ;;
+              esac ;;
+            remove)
+              if ! list_uids | grep -qx "$UID_IN"; then echo "ℹ️ 登録されていません: $UID_IN"; exit 0; fi
+              if [ "$(list_uids | wc -l)" -le 1 ]; then
+                echo "::error::最後の 1 人は削除できません（管理者がいなくなるため）"; exit 1
+              fi
+              code=$(api -X DELETE "$BASE/$UID_IN")
+              [ "$code" = 200 ] || { jq '.error' /tmp/res.json; exit 1; }
+              echo "✅ 削除しました: $UID_IN" ;;
+            list)
+              echo "登録されている UID:"
+              list_uids | sed 's/^/  /' ;;
+          esac

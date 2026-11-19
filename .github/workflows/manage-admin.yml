@@ -35,19 +35,18 @@ jobs:
           fi
           echo "PROJECT=$(jq -r .projects.prod .firebaserc)" >> "$GITHUB_ENV"
 
-      - id: auth
-        uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          token_format: access_token
 
       - name: Run
         env:
           ACTION: ${{ inputs.action }}
           UID_IN: ${{ inputs.uid }}
-          TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
           set -euo pipefail
+          TOKEN=$(gcloud auth print-access-token)
+          echo "::add-mask::$TOKEN"
           BASE="https://firestore.googleapis.com/v1/projects/$PROJECT/databases/(default)/documents/admins"
           api() { curl -sS -o /tmp/res.json -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$@"; }
           list_uids() { api "$BASE?pageSize=300" >/dev/null; jq -r '.documents[]?.name | split("/") | last' /tmp/res.json; }

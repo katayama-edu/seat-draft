@@ -35,8 +35,18 @@ service cloud.firestore {
       allow delete: if isTeacher() && resource.data.ownerUid == uid();
 
       // 参加者。生徒は自分のドキュメントを作るだけ（名前・性別の修正や削除は教員）
+      // 教員は欠席者を absent: true 付きで代理登録できる
       match /players/{playerUid} {
         allow read: if signedIn();
+        allow create: if isRoomOwner(roomId)
+          && playerUid.matches('absent[A-Za-z0-9]{20}')
+          && request.resource.data.keys().hasOnly(['name', 'gender', 'absent', 'joinedAt'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() >= 1
+          && request.resource.data.name.size() <= 20
+          && request.resource.data.gender in ['M', 'F']
+          && request.resource.data.absent == true
+          && request.resource.data.joinedAt == request.time;
         allow create: if signedIn()
           && uid() == playerUid
           && roomData(roomId).phase != 'finished'

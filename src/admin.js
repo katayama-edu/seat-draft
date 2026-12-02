@@ -200,7 +200,7 @@ function renderControls() {
         ${[...SEAT_TYPES, 'fixed'].map((t) => `
           <label class="chip chip-${t} ${S.brush === t ? 'on' : ''}">
             <input type="radio" name="brush" value="${t}" ${S.brush === t ? 'checked' : ''}>
-            ${t === 'fixed' ? '固定席に配置' : SEAT_TYPE_LABEL[t]}
+            ${t === 'fixed' ? '固定席に配置（欠席者も可）' : SEAT_TYPE_LABEL[t]}
           </label>`).join('')}
       </div>
       <div class="row">
@@ -241,6 +241,7 @@ function renderControls() {
         <p>確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> 席
           ${res.conflicts.map((c) => `<br>⚔ ${seatLabel(c.seatId)}：${c.uids.map(nameOf).join('・')}`).join('')}</p>
         ${res.conflicts.length ? '<p class="muted">競合した人はじゃんけん等で決めてください。勝った人は同じ席、負けた人は別の席に再投票します。</p>' : ''}
+        <p class="muted">空いている席をクリックすると、欠席者などを先生が配置できます。</p>
         <div class="row">
           ${action === 'nextRound'
             ? `<button class="btn btn-primary btn-lg" id="nextRound">第${r.round + 1}回投票へ（競合者のみ）</button>
@@ -255,7 +256,7 @@ function renderControls() {
       <div class="row">
         <button class="btn btn-primary" id="print">印刷</button>
         <button class="btn" id="csv">CSV 出力</button>
-        <span class="muted">席をクリックすると手動で修正できます</span>
+        <span class="muted">席をクリックすると手動で修正できます（欠席者の名前を入力して配置することもできます）</span>
       </div>
       <div class="row">
         <button class="btn" id="newDraw">新しい席替えを始める（固定席は維持）</button>
@@ -284,7 +285,7 @@ function renderSeats() {
   const r = S.room;
   const votesBySeat = {};
   if (r.phase === 'voting') for (const v of S.votes) (votesBySeat[v.seatId] ||= []).push(v.uid);
-  const clickable = r.phase === 'setup' || r.phase === 'finished';
+  const clickable = ['setup', 'revealed', 'finished'].includes(r.phase);
 
   renderGrid($('#seatGrid'), r, (id) => {
     const owner = r.assignments?.[id];
@@ -318,7 +319,7 @@ function renderPlayers() {
     const status = seatOf[p.uid] ? seatLabel(seatOf[p.uid])
       : r.phase === 'voting' ? (voted.has(p.uid) ? '送信済み' : '未送信') : '未確定';
     return `<li>
-      <span class="pname">${esc(p.name)}</span>
+      <span class="pname">${esc(p.name)}${p.absent ? ' <span class="muted">（欠席・先生が入力）</span>' : ''}</span>
       <button class="btn btn-sm gender-${p.gender}" data-gender="${p.uid}" title="クリックで男女を切り替え">${GENDER_LABEL[p.gender]}</button>
       <span class="muted">${status}</span>
       <button class="btn btn-sm btn-ghost" data-remove="${p.uid}" title="削除">✕</button>
@@ -359,7 +360,7 @@ async function applyPreset(kind) {
 
 async function onSeatClick(id) {
   const r = S.room;
-  if (r.phase === 'finished' || S.brush === 'fixed') return assignManually(id);
+  if (r.phase !== 'setup' || S.brush === 'fixed') return assignManually(id);
   const upd = { [`seatTypes.${id}`]: S.brush };
   if (S.brush === 'none' && r.assignments?.[id]) {
     upd[`assignments.${id}`] = deleteField();
@@ -368,30 +369,66 @@ async function onSeatClick(id) {
   await updateDoc(roomRef(), upd).catch(errorModal);
 }
 
-/** 固定席の配置（準備中）・終了後の手動修正 */
+const NEW_ABSENT = '__absent__';
+
+function absentId() {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const buf = crypto.getRandomValues(new Uint8Array(20));
+  return `absent${[...buf].map((b) => chars[b % chars.length]).join('')}`;
+}
+
+/**
+ * 席に生徒を配置する。準備中は固定席、結果発表中・終了後は手動配置。
+ * 参加していない（欠席の）生徒は、先生が名前を入力してその場で配置できる。
+ */
 async function assignManually(id) {
   const r = S.room;
-  if (r.seatTypes[id] === 'none') return;
+  const type = r.seatTypes[id];
+  if (type === 'none') return;
   const settled = new Set(settledUids(r.assignments));
   const current = r.assignments?.[id];
   const candidates = playerList()
-    .filter((p) => (!settled.has(p.uid) || p.uid === current) && seatAccepts(r.seatTypes[id], p.gender));
+    .filter((p) => (!settled.has(p.uid) || p.uid === current) && seatAccepts(type, p.gender));
   const opts = candidates.map((p) => `<option value="${p.uid}" ${p.uid === current ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
   const isSetup = r.phase === 'setup';
-  const res = await showModal({
+  const genderRadio = (g) => `<label><input type="radio" name="absentGender" value="${g}"
+      ${seatAccepts(type, g) ? '' : 'disabled'} ${type === g || (type === 'any' && g === 'M') ? 'checked' : ''}>${GENDER_LABEL[g]}</label>`;
+
+  const modal = showModal({
     title: `${seatLabel(id)} に${isSetup ? '固定配置' : '配置'}`,
-    body: candidates.length
-      ? `<select id="pickPlayer" class="input"><option value="">（空席にする）</option>${opts}</select>
-         <p class="muted">${SEAT_TYPE_LABEL[r.seatTypes[id]]}席に座れる未確定の生徒だけが表示されます。</p>`
-      : `<p>この席に座れる未確定の生徒がいません。</p><input type="hidden" id="pickPlayer" value="">`,
+    body: `<select id="pickPlayer" class="input">
+        <option value="">（空席にする）</option>${opts}
+        <option value="${NEW_ABSENT}">＋ 欠席者の名前を入力して配置</option>
+      </select>
+      <div id="absentForm" class="stack" hidden style="margin-top:12px">
+        <input id="absentName" type="text" maxlength="20" placeholder="生徒の名前" autocomplete="off">
+        <div class="radio-row">${genderRadio('M')}${genderRadio('F')}</div>
+      </div>
+      <p class="muted">${SEAT_TYPE_LABEL[type]}席に座れる未確定の生徒だけが表示されます。</p>`,
     buttons: [{ label: 'キャンセル', value: false }, { label: '決定', value: true, primary: true }],
   });
-  if (!res) return;
-  const uid = $('#pickPlayer').value;
-  const upd = uid
+  $('#pickPlayer').addEventListener('change', (e) => {
+    $('#absentForm').hidden = e.target.value !== NEW_ABSENT;
+    if (!$('#absentForm').hidden) $('#absentName').focus();
+  });
+  if (!(await modal)) return;
+
+  let uid = $('#pickPlayer').value;
+  const batch = writeBatch(S.db);
+  if (uid === NEW_ABSENT) {
+    const name = $('#absentName').value.trim();
+    const gender = document.querySelector('input[name=absentGender]:checked')?.value;
+    if (!name || !gender) {
+      await showModal({ title: '入力が足りません', body: '欠席者の名前と性別を入力してください。', tone: 'error' });
+      return assignManually(id);
+    }
+    uid = absentId();
+    batch.set(doc(roomRef(), 'players', uid), { name, gender, absent: true, joinedAt: serverTimestamp() });
+  }
+  batch.update(roomRef(), uid
     ? { [`assignments.${id}`]: uid, [`fixedSeats.${id}`]: isSetup ? true : deleteField() }
-    : { [`assignments.${id}`]: deleteField(), [`fixedSeats.${id}`]: deleteField() };
-  await updateDoc(roomRef(), upd).catch(errorModal);
+    : { [`assignments.${id}`]: deleteField(), [`fixedSeats.${id}`]: deleteField() });
+  await batch.commit().catch(errorModal);
 }
 
 async function toggleGender(uid) {

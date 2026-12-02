@@ -186,3 +186,30 @@ test('ラウンド結果は全員が読めるが、書けるのは担当教員�
   await assertSucceeds(getDoc(doc(db('girl'), 'rooms', ROOM, 'rounds', '1-1')));
   await assertFails(setDoc(doc(db('girl'), 'rooms', ROOM, 'rounds', '1-1'), { votes: [] }));
 });
+
+// --- 欠席者の代理登録 -----------------------------------------------------------
+
+const ABSENT = 'absentAbCdEfGhIjKlMnOpQrSt';
+const absentDoc = (extra = {}) => ({ name: '欠席太郎', gender: 'M', absent: true, joinedAt: serverTimestamp(), ...extra });
+
+test('担当教員は欠席者を代理登録できる', async () => {
+  await assertSucceeds(setDoc(doc(db(TEACHER), 'rooms', ROOM, 'players', ABSENT), absentDoc()));
+});
+
+test('欠席者の代理登録: ID 形式・余計な項目・absent なしは拒否', async () => {
+  await assertFails(setDoc(doc(db(TEACHER), 'rooms', ROOM, 'players', 'someStudentUid'), absentDoc()));
+  await assertFails(setDoc(doc(db(TEACHER), 'rooms', ROOM, 'players', ABSENT), absentDoc({ isAdmin: true })));
+  await assertFails(setDoc(doc(db(TEACHER), 'rooms', ROOM, 'players', ABSENT), absentDoc({ absent: false })));
+});
+
+test('生徒や他の教員は欠席者を代理登録できない', async () => {
+  await assertFails(setDoc(doc(db('boy'), 'rooms', ROOM, 'players', ABSENT), absentDoc()));
+  await env.withSecurityRulesDisabled((ctx) =>
+    setDoc(doc(ctx.firestore(), 'admins', 'teacher2'), { name: 'T2' }));
+  await assertFails(setDoc(doc(db('teacher2'), 'rooms', ROOM, 'players', ABSENT), absentDoc()));
+});
+
+test('生徒が自分の登録に absent を付けることはできない', async () => {
+  await assertFails(setDoc(doc(db('newkid'), 'rooms', ROOM, 'players', 'newkid'),
+    { name: 'x', gender: 'M', absent: true, joinedAt: serverTimestamp() }));
+});

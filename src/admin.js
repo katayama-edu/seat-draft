@@ -128,6 +128,7 @@ function openRoom(code) {
 let votesUnsub = null;
 function watchVotes() {
   votesUnsub?.();
+  S.votes = [];
   const { drawNo, round } = S.room;
   const q = query(collection(roomRef(), 'votes'), where('drawNo', '==', drawNo), where('round', '==', round));
   votesUnsub = onSnapshot(q, (qs) => {
@@ -224,31 +225,41 @@ function renderControls() {
       ? playerList().filter((p) => !settled.has(p.uid)).map((p) => p.uid)
       : r.eligibleUids;
     const notYet = targets.filter((u) => !voted.has(u));
+    const isLast = r.round >= r.maxRounds;
     el.innerHTML = `
-      <div class="row"><button class="btn btn-primary btn-lg" id="closeVoting">締め切って結果を確定</button></div>
+      <div id="prevResult"></div>
+      <div class="row">
+        <button class="btn btn-primary btn-lg" id="closeVoting">締め切って結果を確定</button>
+        ${r.round > 1 && !isLast ? '<button class="btn" id="closeAndStop">確定して投票を終わりにする</button>' : ''}
+      </div>
       <p class="muted">未送信（${notYet.length}人）：${notYet.map(nameOf).join('、') || 'なし'}</p>
-      <p class="muted">未送信の人は無視して確定します。</p>`;
-    $('#closeVoting').onclick = closeVoting;
+      <p class="muted">未送信の人は無視して確定します。${isLast
+        ? '今回が最後の投票です。'
+        : '競合があれば、確定と同時に次の投票（競合した人のみ）が始まります。'}</p>`;
+    $('#closeVoting').onclick = () => closeVoting(false);
+    $('#closeAndStop')?.addEventListener('click', () => closeVoting(true));
+    if (r.round > 1) {
+      loadResult(r.round - 1).then((res) => {
+        if (!res || S.room?.phase !== 'voting' || S.room.round !== r.round) return;
+        $('#prevResult').innerHTML = `<p>第${res.round}回の結果：確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> 席
+          ${res.conflicts.map((c) => `<br>⚔ ${seatLabel(c.seatId)}：${c.uids.map(nameOf).join('・')}`).join('')}</p>
+          <p class="muted">競合した人にはじゃんけんをするよう表示しています。勝った人は同じ席、負けた人は別の席に投票します。</p>`;
+      });
+    }
   } else if (r.phase === 'locked') {
     el.innerHTML = `<p>集計中です。画面が進まない場合は <button class="btn btn-sm" id="retryClose">集計をやり直す</button></p>`;
-    $('#retryClose').onclick = () => tallyAndReveal();
+    $('#retryClose').onclick = () => tallyAndReveal();  // 途中で止まった集計をやり直す
   } else if (r.phase === 'revealed') {
     el.innerHTML = '<p class="muted">結果を読み込み中…</p>';
+    // 競合があれば確定と同時に次の回へ進むので、ここに来るのは投票を終えたときだけ
     loadResult().then((res) => {
       if (S.room?.phase !== 'revealed' || !res) return;
-      const action = nextAction({ round: r.round, maxRounds: r.maxRounds, conflicts: res.conflicts });
       el.innerHTML = `
-        <p>確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> 席
+        <p>第${res.round}回の結果：確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> 席
           ${res.conflicts.map((c) => `<br>⚔ ${seatLabel(c.seatId)}：${c.uids.map(nameOf).join('・')}`).join('')}</p>
-        ${res.conflicts.length ? '<p class="muted">競合した人はじゃんけん等で決めてください。勝った人は同じ席、負けた人は別の席に再投票します。</p>' : ''}
-        <p class="muted">空いている席をクリックすると、欠席者などを先生が配置できます。</p>
-        <div class="row">
-          ${action === 'nextRound'
-            ? `<button class="btn btn-primary btn-lg" id="nextRound">第${r.round + 1}回投票へ（競合者のみ）</button>
-               <button class="btn" id="finish">ここで終了して残りを自動振り分け</button>`
-            : `<button class="btn btn-primary btn-lg" id="finish">残りを自動振り分けして終了</button>`}
-        </div>`;
-      $('#nextRound')?.addEventListener('click', () => startNextRound(res));
+        <p class="muted">投票はここまでです。${res.conflicts.length ? '競合した人も含め、' : ''}未確定の人は自動振り分けで空いている席に配置されます。
+          その前に、空いている席をクリックして欠席者などを配置することもできます。</p>
+        <div class="row"><button class="btn btn-primary btn-lg" id="finish">残りを自動振り分けして終了</button></div>`;
       $('#finish').addEventListener('click', finish);
     });
   } else if (r.phase === 'finished') {
@@ -460,13 +471,21 @@ async function startVoting() {
   }).catch(errorModal);
 }
 
-async function closeVoting() {
-  const ok = await confirmModal('締め切りますか？', `送信 ${S.votes.length} 人分で結果を確定し、全員に発表します。`, '確定して発表', 'info');
+async function closeVoting(stop) {
+  const r = S.room;
+  const next = !stop && r.round < r.maxRounds
+    ? `<br>競合があれば、そのまま第${r.round + 1}回投票（競合した人のみ）を始めます。`
+    : '<br>次の投票は行わず、終了の手続きに進みます。';
+  const ok = await confirmModal('締め切りますか？', `送信 ${S.votes.length} 人分で結果を確定し、全員に発表します。${next}`, '確定して発表', 'info');
   if (!ok) return;
-  await tallyAndReveal();
+  await tallyAndReveal({ stop });
 }
 
-async function tallyAndReveal() {
+/**
+ * 締め切って集計し、結果を公開する。
+ * 競合があり上限回数に達していなければ、同じ書き込みで次ラウンド（競合者のみ）を開始する。
+ */
+async function tallyAndReveal({ stop = false } = {}) {
   try {
     // 先に締め切ってから集計する（集計中に票が増えないよう、ルールで投票を拒否させる）
     await updateDoc(roomRef(), { phase: 'locked' });
@@ -479,7 +498,13 @@ async function tallyAndReveal() {
     const { settled, conflicts } = tally(votes);
 
     const batch = writeBatch(S.db);
-    const upd = { phase: 'revealed', votedCount: votes.length };
+    const goNext = !stop && nextAction({ round, maxRounds: S.room.maxRounds, conflicts }) === 'nextRound';
+    const upd = goNext
+      ? {
+        phase: 'voting', round: round + 1, ...nextRoundState(conflicts), votedCount: 0,
+        eligibleCount: conflicts.reduce((n, c) => n + c.uids.length, 0),
+      }
+      : { phase: 'revealed', votedCount: votes.length, reservedSeats: {}, eligibleUids: [] };
     for (const s of settled) upd[`assignments.${s.seatId}`] = s.uid;
     batch.update(roomRef(), upd);
     batch.set(doc(roomRef(), 'rounds', roundDocId(drawNo, round)), {
@@ -490,21 +515,13 @@ async function tallyAndReveal() {
 }
 
 const resultCache = {};
-async function loadResult() {
-  const key = `${S.roomId}/${roundDocId(S.room.drawNo, S.room.round)}`;
+async function loadResult(round = S.room.round) {
+  const key = `${S.roomId}/${roundDocId(S.room.drawNo, round)}`;
   if (!resultCache[key]) {
     const snap = await getDoc(doc(S.db, 'rooms', S.roomId, 'rounds', key.split('/')[1]));
     if (snap.exists()) resultCache[key] = snap.data();
   }
   return resultCache[key] ?? null;
-}
-
-async function startNextRound(res) {
-  const { reservedSeats, eligibleUids } = nextRoundState(res.conflicts);
-  await updateDoc(roomRef(), {
-    phase: 'voting', round: S.room.round + 1, reservedSeats, eligibleUids,
-    votedCount: 0, eligibleCount: eligibleUids.length,
-  }).catch(errorModal);
 }
 
 async function finish() {

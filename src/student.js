@@ -86,7 +86,7 @@ function startGame() {
       watchMyVote();
       S.selected = null;
     }
-    if (['revealed', 'finished'].includes(S.room.phase)) watchResult();
+    watchResult();
     render();
   }));
   S.unsubs.push(onSnapshot(collection(roomRef, 'players'), (qs) => {
@@ -110,9 +110,18 @@ function watchMyVote() {
 
 let resultKey = null;
 let resultUnsub = null;
+/** 直近に発表された結果を監視する（競合があると確定と同時に次の投票が始まるので、投票中は前回分） */
+function latestResultKey() {
+  const { phase, drawNo, round } = S.room;
+  if (phase === 'finished') return roundDocId(drawNo, 'auto');
+  if (phase === 'revealed') return roundDocId(drawNo, round);
+  if (phase === 'voting' && round > 1) return roundDocId(drawNo, round - 1);
+  return null;
+}
+
 function watchResult() {
-  const key = S.room.phase === 'finished' ? roundDocId(S.room.drawNo, 'auto') : roundDocId(S.room.drawNo, S.room.round);
-  if (key === resultKey) return;
+  const key = latestResultKey();
+  if (!key || key === resultKey) return;
   resultKey = key;
   resultUnsub?.();
   resultUnsub = onSnapshot(doc(S.db, 'rooms', S.roomId, 'rounds', key), (snap) => {
@@ -141,6 +150,12 @@ function announce(key) {
   const conflict = r.conflicts?.find((c) => c.uids.includes(S.uid));
   if (settled) {
     showModal({ title: '確定！', body: `<b>${seatLabel(settled.seatId)}</b> に決まりました！`, tone: 'success' });
+  } else if (conflict && S.room.phase !== 'voting') {
+    showModal({
+      title: '競合しました',
+      tone: 'warn',
+      body: `<b>${seatLabel(conflict.seatId)}</b> は競合しました。<br>投票は今回で終わりなので、最後に先生が空いている席へ振り分けます。`,
+    });
   } else if (conflict) {
     const rivals = conflict.uids.filter((u) => u !== S.uid).map((u) => esc(S.players[u]?.name ?? '?')).join('、');
     showModal({
@@ -149,9 +164,11 @@ function announce(key) {
       body: `<b>${seatLabel(conflict.seatId)}</b> で <b>${rivals}</b> さんと競合しました。<br><br>
         じゃんけん等で決めてください。<br>
         ・<b>勝った人</b>：同じ席にもう一度投票<br>
-        ・<b>負けた人</b>：別の空いている席に投票`,
+        ・<b>負けた人</b>：別の空いている席に投票
+        ${S.room.phase === 'voting' && S.room.round > r.round
+          ? '<br><br>次の投票はもう始まっています。<b>じゃんけんで決まってから</b>送信してください。' : ''}`,
     });
-  } else if (!mySeat && S.room.round === 1) {
+  } else if (!mySeat && r.round === 1) {
     showModal({ title: '結果発表', body: '今回は投票していませんでした。最後に自動で振り分けられます。' });
   }
 }

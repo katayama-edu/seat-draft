@@ -3,13 +3,13 @@ import {
 } from 'firebase/auth';
 import {
   doc, collection, query, where, getDoc, getDocs, setDoc, updateDoc, deleteField,
-  onSnapshot, writeBatch, serverTimestamp,
+  onSnapshot, writeBatch, serverTimestamp, arrayRemove,
 } from 'firebase/firestore';
 import qrcode from 'qrcode-generator';
 import { initFirebase, isLocal } from './firebase.js';
 import {
   SEAT_TYPES, SEAT_TYPE_LABEL, GENDER_LABEL, seatAccepts, settledUids, resizeSeatTypes, tally,
-  nextRoundState, nextAction, autoAssign, randomRoomCode, roundDocId,
+  nextRoundState, nextAction, autoAssign, randomRoomCode, roundDocId, voteDocId,
 } from './draft.js';
 import {
   $, esc, seatLabel, renderGrid, showModal, confirmModal, errorModal, watchConnection,
@@ -233,6 +233,7 @@ function renderControls() {
         ${r.round > 1 && !isLast ? '<button class="btn" id="closeAndStop">確定して投票を終わりにする</button>' : ''}
       </div>
       <p class="muted">未送信（${notYet.length}人）：${notYet.map(nameOf).join('、') || 'なし'}</p>
+      <p class="muted">席をクリックすると、⚔ 競合中の席は勝った人を選んで確定、空いている席は生徒や欠席者を配置できます。</p>
       <p class="muted">未送信の人は無視して確定します。${isLast
         ? '今回が最後の投票です。'
         : '競合があれば、確定と同時に次の投票（競合した人のみ）が始まります。'}</p>`;
@@ -296,7 +297,7 @@ function renderSeats() {
   const r = S.room;
   const votesBySeat = {};
   if (r.phase === 'voting') for (const v of S.votes) (votesBySeat[v.seatId] ||= []).push(v.uid);
-  const clickable = ['setup', 'revealed', 'finished'].includes(r.phase);
+  const clickable = ['setup', 'voting', 'revealed', 'finished'].includes(r.phase);
 
   renderGrid($('#seatGrid'), r, (id) => {
     const owner = r.assignments?.[id];
@@ -389,8 +390,9 @@ function absentId() {
 }
 
 /**
- * 席に生徒を配置する。準備中は固定席、結果発表中・終了後は手動配置。
+ * 席に生徒を配置する。準備中は固定席、それ以外（投票の途中を含む）は手動配置。
  * 参加していない（欠席の）生徒は、先生が名前を入力してその場で配置できる。
+ * 投票中に競合席をクリックした場合は、競合した人の中から勝った人を選んで確定する。
  */
 async function assignManually(id) {
   const r = S.room;
@@ -398,15 +400,30 @@ async function assignManually(id) {
   if (type === 'none') return;
   const settled = new Set(settledUids(r.assignments));
   const current = r.assignments?.[id];
+  const voting = r.phase === 'voting';
+  const rivals = voting ? r.reservedSeats?.[id] : null;
   const candidates = playerList()
     .filter((p) => (!settled.has(p.uid) || p.uid === current) && seatAccepts(type, p.gender));
-  const opts = candidates.map((p) => `<option value="${p.uid}" ${p.uid === current ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+  const votersHere = voting ? S.votes.filter((v) => v.seatId === id).map((v) => v.uid) : [];
+  const option = (p) => `<option value="${p.uid}" ${p.uid === current ? 'selected' : ''}>${esc(p.name)}</option>`;
+  // 競合席では競合した人を先頭に出す（それ以外の生徒や欠席者も選べる）
+  const opts = rivals
+    ? `<optgroup label="⚔ 競合した人">${candidates.filter((p) => rivals.includes(p.uid)).map(option).join('')}</optgroup>
+       <optgroup label="その他の未確定の生徒">${candidates.filter((p) => !rivals.includes(p.uid)).map(option).join('')}</optgroup>`
+    : candidates.map(option).join('');
   const isSetup = r.phase === 'setup';
   const genderRadio = (g) => `<label><input type="radio" name="absentGender" value="${g}"
       ${seatAccepts(type, g) ? '' : 'disabled'} ${type === g || (type === 'any' && g === 'M') ? 'checked' : ''}>${GENDER_LABEL[g]}</label>`;
 
+  const note = rivals
+    ? `<p class="muted">⚔ 競合中の席です。じゃんけんに勝った人を選ぶと、その人の席に確定します。負けた人はそのまま別の席に投票できます。
+       競合した人以外の生徒や、欠席者（名前を入力）を確定させることもできます。</p>`
+    : `<p class="muted">${SEAT_TYPE_LABEL[type]}席に座れる未確定の生徒だけが表示されます。</p>`;
+  const warn = votersHere.length
+    ? `<p class="muted">⚠ この席には ${votersHere.map(nameOf).join('、')} さんが投票済みです。別の人を配置すると、その票は取り消され、選び直すよう本人の画面に表示されます。</p>`
+    : '';
   const modal = showModal({
-    title: `${seatLabel(id)} に${isSetup ? '固定配置' : '配置'}`,
+    title: rivals ? `${seatLabel(id)}（競合中）に配置` : `${seatLabel(id)} に${isSetup ? '固定配置' : '配置'}`,
     body: `<select id="pickPlayer" class="input">
         <option value="">（空席にする）</option>${opts}
         <option value="${NEW_ABSENT}">＋ 欠席者の名前を入力して配置</option>
@@ -415,7 +432,7 @@ async function assignManually(id) {
         <input id="absentName" type="text" maxlength="20" placeholder="生徒の名前" autocomplete="off">
         <div class="radio-row">${genderRadio('M')}${genderRadio('F')}</div>
       </div>
-      <p class="muted">${SEAT_TYPE_LABEL[type]}席に座れる未確定の生徒だけが表示されます。</p>`,
+      ${note}${warn}`,
     buttons: [{ label: 'キャンセル', value: false }, { label: '決定', value: true, primary: true }],
   });
   $('#pickPlayer').addEventListener('change', (e) => {
@@ -436,9 +453,17 @@ async function assignManually(id) {
     uid = absentId();
     batch.set(doc(roomRef(), 'players', uid), { name, gender, absent: true, joinedAt: serverTimestamp() });
   }
-  batch.update(roomRef(), uid
+  const upd = uid
     ? { [`assignments.${id}`]: uid, [`fixedSeats.${id}`]: isSetup ? true : deleteField() }
-    : { [`assignments.${id}`]: deleteField(), [`fixedSeats.${id}`]: deleteField() });
+    : { [`assignments.${id}`]: deleteField(), [`fixedSeats.${id}`]: deleteField() };
+  if (voting && uid) {
+    // 投票の途中で確定させた場合: 競合を解き、この席への票と本人の票を取り消す（取り消された人は選び直せる）
+    upd[`reservedSeats.${id}`] = deleteField();
+    upd.eligibleUids = arrayRemove(uid);
+    const cancel = new Set([...votersHere, ...S.votes.filter((v) => v.uid === uid).map((v) => v.uid)]);
+    for (const voter of cancel) batch.delete(doc(roomRef(), 'votes', voteDocId(r.drawNo, r.round, voter)));
+  }
+  batch.update(roomRef(), upd);
   await batch.commit().catch(errorModal);
 }
 
@@ -493,7 +518,7 @@ async function tallyAndReveal({ stop = false } = {}) {
     const qs = await getDocs(query(collection(roomRef(), 'votes'),
       where('drawNo', '==', drawNo), where('round', '==', round)));
     const votes = qs.docs.map((d) => d.data())
-      .filter((v) => !assignments?.[v.seatId])
+      .filter((v) => !assignments?.[v.seatId] && !settledUids(assignments).includes(v.uid))
       .map((v) => ({ uid: v.uid, seatId: v.seatId }));
     const { settled, conflicts } = tally(votes);
 

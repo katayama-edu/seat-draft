@@ -85,6 +85,11 @@ function startGame() {
     if (!prev || prev.drawNo !== S.room.drawNo || prev.round !== S.room.round) {
       watchMyVote();
       S.selected = null;
+    } else if (prev.phase === 'voting' && S.room.phase === 'voting') {
+      // 投票の途中で先生が席を決めた（集計による確定はラウンドが進むのでここには来ない）
+      const before = mySeatIn(prev);
+      const now = mySeatIn(S.room);
+      if (!before && now) showModal({ title: '席が決まりました', body: `先生があなたの席を <b>${seatLabel(now)}</b> に決めました。`, tone: 'success' });
     }
     watchResult();
     render();
@@ -103,10 +108,24 @@ function watchMyVote() {
   const { drawNo, round } = S.room;
   if (!round) return;
   voteUnsub = onSnapshot(doc(S.db, 'rooms', S.roomId, 'votes', voteDocId(drawNo, round, S.uid)), (snap) => {
+    const before = S.myVote;
     S.myVote = snap.exists() ? snap.data().seatId : null;
     render();
+    if (before && !S.myVote) {
+      // 先生がその席に別の人を配置して票を取り消した。自分の席が決まった場合は別の案内が出る
+      setTimeout(() => {
+        if (S.room.phase !== 'voting' || S.room.round !== round || mySeatIn(S.room)) return;
+        showModal({
+          title: 'もう一度選んでください',
+          tone: 'warn',
+          body: `先生が <b>${seatLabel(before)}</b> に別の人を配置したため、送信した票は取り消されました。<br>空いている席からもう一度選んで送信してください。`,
+        });
+      }, 800);
+    }
   });
 }
+
+const mySeatIn = (room) => Object.entries(room?.assignments || {}).find(([, u]) => u === S.uid)?.[0];
 
 let resultKey = null;
 let resultUnsub = null;

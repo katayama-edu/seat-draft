@@ -3,7 +3,7 @@ import {
 } from 'firebase/auth';
 import {
   doc, collection, query, where, getDoc, getDocs, setDoc, updateDoc, deleteField,
-  onSnapshot, writeBatch, serverTimestamp, arrayRemove,
+  onSnapshot, writeBatch, serverTimestamp, arrayRemove, arrayUnion,
 } from 'firebase/firestore';
 import qrcode from 'qrcode-generator';
 import { initFirebase, isLocal } from './firebase.js';
@@ -11,6 +11,10 @@ import {
   SEAT_TYPES, SEAT_TYPE_LABEL, GENDER_LABEL, seatAccepts, settledUids, resizeSeatTypes, tally,
   nextRoundState, nextAction, autoAssign, randomRoomCode, roundDocId, voteDocId,
 } from './draft.js';
+import {
+  capacityLabel, itemCapacity, sortedItems, membersOf, freeSlots, roomFor, itemAccepts, surveyTally,
+  surveyNextRoundState, openItems, surveyAutoAssign, newItemId, surveyCapacitySummary,
+} from './survey.js';
 import {
   $, esc, seatLabel, renderGrid, showModal, confirmModal, errorModal, watchConnection,
 } from './ui.js';
@@ -28,6 +32,14 @@ const roomRef = () => doc(S.db, 'rooms', S.roomId);
 const studentUrl = (code) => `${location.origin}/?room=${code}`;
 const playerList = () => Object.entries(S.players).map(([uid, p]) => ({ uid, ...p }));
 const nameOf = (uid) => esc(S.players[uid]?.name ?? '（退出）');
+const isSurvey = () => S.room?.mode === 'survey';
+const genderOf = (uid) => S.players[uid]?.gender;
+const MODE_LABEL = { seat: '席替え', survey: '希望調査' };
+/** 確定済み（席が決まった / 所属が決まった）の uid */
+const settledSet = (r = S.room) => new Set(r.mode === 'survey' ? Object.keys(r.members || {}) : settledUids(r.assignments));
+const itemName = (id) => esc(S.room.items?.[id]?.name ?? '（削除された項目）');
+/** 希望調査の受付状況（性別ごとの受付中の項目）を作り直す */
+const computeOpen = (members, reservedItems) => openItems(S.room.items, members, genderOf, reservedItems);
 
 async function main() {
   watchConnection($('#offline'));
@@ -74,9 +86,13 @@ async function listRooms() {
   const rooms = qs.docs.map((d) => ({ id: d.id, ...d.data() }))
     .sort((a, b) => (b.createdAt?.seconds ?? 0) - (a.createdAt?.seconds ?? 0));
   $('#roomList').innerHTML = rooms.length
-    ? rooms.map((r) => `<li><a href="?room=${r.id}"><b>${esc(r.className)}</b><span class="muted">コード ${r.id}・${phaseLabel(r.phase)}</span></a></li>`).join('')
+    ? rooms.map((r) => `<li><a href="?room=${r.id}"><b>${esc(r.className)}</b><span class="muted">${MODE_LABEL[r.mode || 'seat']}・コード ${r.id}・${phaseLabel(r.phase)}</span></a></li>`).join('')
     : '<li class="muted">まだ部屋がありません</li>';
 }
+
+const SURVEY_DEFAULTS = {
+  items: {}, members: {}, fixedMembers: {}, reservedItems: {}, openItems: { M: [], F: [] },
+};
 
 async function onCreateRoom(e) {
   e.preventDefault();
@@ -86,11 +102,13 @@ async function onCreateRoom(e) {
     let code;
     do { code = randomRoomCode(); } while ((await getDoc(doc(S.db, 'rooms', code))).exists());
     const rows = 6; const cols = 6;
+    const mode = document.querySelector('input[name=newMode]:checked')?.value === 'survey' ? 'survey' : 'seat';
     await setDoc(doc(S.db, 'rooms', code), {
-      ownerUid: S.user.uid, className, createdAt: serverTimestamp(),
+      ownerUid: S.user.uid, className, createdAt: serverTimestamp(), mode,
       phase: 'setup', drawNo: 1, round: 0, maxRounds: 3, rows, cols,
       seatTypes: resizeSeatTypes({}, rows, cols), assignments: {}, fixedSeats: {},
       eligibleUids: [], reservedSeats: {}, votedCount: 0, eligibleCount: 0,
+      ...SURVEY_DEFAULTS,
     });
     location.search = `?room=${code}`;
   } catch (err) { errorModal(err); }
@@ -142,7 +160,7 @@ function watchVotes() {
 function syncCounts() {
   const r = S.room;
   if (r.phase !== 'voting') return;
-  const settled = new Set(settledUids(r.assignments));
+  const settled = settledSet();
   const eligibleCount = r.round === 1
     ? playerList().filter((p) => !settled.has(p.uid)).length
     : r.eligibleUids.length;
@@ -162,8 +180,10 @@ function render() {
   const r = S.room;
   if (!r) return;
   syncCounts();
-  $('#roomTitle').textContent = r.className;
-  $('#printTitle').textContent = `${r.className} 座席表`;
+  const survey = isSurvey();
+  document.body.dataset.mode = survey ? 'survey' : 'seat';
+  $('#roomTitle').textContent = `${r.className}（${MODE_LABEL[survey ? 'survey' : 'seat']}）`;
+  $('#printTitle').textContent = `${r.className} ${survey ? '希望調査の結果' : '座席表'}`;
   $('#roomCodeLabel').textContent = S.roomId;
   $('#roomUrl').textContent = studentUrl(S.roomId);
   $('#roomUrl').href = studentUrl(S.roomId);
@@ -172,24 +192,45 @@ function render() {
   const banner = $('#banner');
   const round = r.round ? `第${r.round}回投票（最大${r.maxRounds}回）` : '';
   banner.textContent = {
-    setup: '準備中：座席の属性と固定席を設定し、「投票開始」を押してください',
+    setup: survey
+      ? '準備中：項目と定員を設定し、「投票開始」を押してください'
+      : '準備中：座席の属性と固定席を設定し、「投票開始」を押してください',
     voting: `${round}：受付中 ― 送信 ${S.votes.length} / ${r.eligibleCount ?? 0} 人`,
     locked: '集計中…',
     revealed: `${round}：結果発表中`,
-    finished: '席替え完了',
+    finished: survey ? '希望調査 完了' : '席替え完了',
   }[r.phase];
   banner.className = `banner banner-${r.phase === 'voting' ? 'action' : 'info'}`;
 
-  renderControls();
-  renderSeats();
+  // 準備中に項目名などを入力している最中は、操作欄を描き直さない（入力が消えないように）
+  const editing = r.phase === 'setup' && $('#controls').contains(document.activeElement)
+    && document.activeElement.matches('input[type=text], input[type=number]');
+  if (editing) { if ($('#capacity')) $('#capacity').innerHTML = capacityText(); } else renderControls();
+  if (survey) renderItems(); else renderSeats();
   renderPlayers();
+}
+
+function conflictLine(c) {
+  return isSurvey()
+    ? `<br>⚔ ${itemName(c.itemId)}（残り${c.slots}枠）：${c.uids.map(nameOf).join('・')}`
+    : `<br>⚔ ${seatLabel(c.seatId)}：${c.uids.map(nameOf).join('・')}`;
+}
+
+function modeSwitch() {
+  const mode = isSurvey() ? 'survey' : 'seat';
+  return `<div class="row"><span class="muted">モード：</span>
+    ${['seat', 'survey'].map((m) => `<label class="chip ${mode === m ? 'on' : ''}">
+      <input type="radio" name="mode" value="${m}" ${mode === m ? 'checked' : ''}>${MODE_LABEL[m]}</label>`).join('')}
+  </div>`;
 }
 
 function renderControls() {
   const r = S.room;
   const el = $('#controls');
+  const survey = isSurvey();
+  const unit = survey ? '項目' : '席';
   if (r.phase === 'setup') {
-    el.innerHTML = `
+    el.innerHTML = modeSwitch() + (survey ? surveySetupHtml() : `
       <div class="row">
         <label>縦（列数） <input type="number" id="rows" min="1" max="12" value="${r.rows}"></label>
         <label>横（席数） <input type="number" id="cols" min="1" max="12" value="${r.cols}"></label>
@@ -209,18 +250,22 @@ function renderControls() {
         <button class="btn btn-sm" data-preset="cols">縦の列で男女交互</button>
         <button class="btn btn-sm" data-preset="checker">市松模様</button>
         <button class="btn btn-sm" data-preset="any">全部「誰でも」</button>
-      </div>
+      </div>`) + `
       <div class="row"><button class="btn btn-primary btn-lg" id="startVoting">投票開始</button>
         <span class="muted" id="capacity"></span></div>`;
-    $('#applySize').onclick = applySize;
+    for (const i of el.querySelectorAll('input[name=mode]')) i.onchange = (e) => switchMode(e.target.value);
     $('#maxRounds').onchange = (e) => updateDoc(roomRef(), { maxRounds: clampInt(e.target.value, 1, 10) });
-    for (const i of el.querySelectorAll('input[name=brush]')) i.onchange = (e) => { S.brush = e.target.value; render(); };
-    for (const b of el.querySelectorAll('[data-preset]')) b.onclick = () => applyPreset(b.dataset.preset);
+    if (survey) bindSurveySetup();
+    else {
+      $('#applySize').onclick = applySize;
+      for (const i of el.querySelectorAll('input[name=brush]')) i.onchange = (e) => { S.brush = e.target.value; render(); };
+      for (const b of el.querySelectorAll('[data-preset]')) b.onclick = () => applyPreset(b.dataset.preset);
+    }
     $('#startVoting').onclick = startVoting;
     $('#capacity').innerHTML = capacityText();
   } else if (r.phase === 'voting') {
     const voted = new Set(S.votes.map((v) => v.uid));
-    const settled = new Set(settledUids(r.assignments));
+    const settled = settledSet();
     const targets = r.round === 1
       ? playerList().filter((p) => !settled.has(p.uid)).map((p) => p.uid)
       : r.eligibleUids;
@@ -233,7 +278,9 @@ function renderControls() {
         ${r.round > 1 && !isLast ? '<button class="btn" id="closeAndStop">確定して投票を終わりにする</button>' : ''}
       </div>
       <p class="muted">未送信（${notYet.length}人）：${notYet.map(nameOf).join('、') || 'なし'}</p>
-      <p class="muted">席をクリックすると、⚔ 競合中の席は勝った人を選んで確定、空いている席は生徒や欠席者を配置できます。</p>
+      <p class="muted">${survey
+        ? '項目をクリックすると、⚔ 競合中の項目は勝った人を選んで確定、それ以外の項目も生徒や欠席者を入れたり外したりできます。'
+        : '席をクリックすると、⚔ 競合中の席は勝った人を選んで確定、空いている席は生徒や欠席者を配置できます。'}</p>
       <p class="muted">未送信の人は無視して確定します。${isLast
         ? '今回が最後の投票です。'
         : '競合があれば、確定と同時に次の投票（競合した人のみ）が始まります。'}</p>`;
@@ -242,9 +289,9 @@ function renderControls() {
     if (r.round > 1) {
       loadResult(r.round - 1).then((res) => {
         if (!res || S.room?.phase !== 'voting' || S.room.round !== r.round) return;
-        $('#prevResult').innerHTML = `<p>第${res.round}回の結果：確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> 席
-          ${res.conflicts.map((c) => `<br>⚔ ${seatLabel(c.seatId)}：${c.uids.map(nameOf).join('・')}`).join('')}</p>
-          <p class="muted">競合した人にはじゃんけんをするよう表示しています。勝った人は同じ席、負けた人は別の席に投票します。</p>`;
+        $('#prevResult').innerHTML = `<p>第${res.round}回の結果：確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> ${unit}
+          ${res.conflicts.map(conflictLine).join('')}</p>
+          <p class="muted">競合した人にはじゃんけんをするよう表示しています。勝った人は同じ${unit}、負けた人は別の${unit}に投票します。</p>`;
       });
     }
   } else if (r.phase === 'locked') {
@@ -256,22 +303,30 @@ function renderControls() {
     loadResult().then((res) => {
       if (S.room?.phase !== 'revealed' || !res) return;
       el.innerHTML = `
-        <p>第${res.round}回の結果：確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> 席
-          ${res.conflicts.map((c) => `<br>⚔ ${seatLabel(c.seatId)}：${c.uids.map(nameOf).join('・')}`).join('')}</p>
+        <p>第${res.round}回の結果：確定 <b>${res.settled.length}</b> 人 ／ 競合 <b>${res.conflicts.length}</b> ${unit}
+          ${res.conflicts.map(conflictLine).join('')}</p>
+        ${survey ? `
+        <p class="muted">投票はここまでです。項目をクリックすると、競合した項目の勝者や欠席者を手動で入れられます。
+          ${res.conflicts.length ? '残った競合は、競合した人の中から抽選で決めます。' : ''}</p>
+        <div class="row">
+          <button class="btn btn-primary btn-lg" id="finish">残りを自動振り分けして終了</button>
+          <button class="btn" id="finishLottery">${res.conflicts.length ? '抽選だけして終了（未所属の人は残す）' : '振り分けずに終了'}</button>
+        </div>` : `
         <p class="muted">投票はここまでです。${res.conflicts.length ? '競合した人も含め、' : ''}未確定の人は自動振り分けで空いている席に配置されます。
           その前に、空いている席をクリックして欠席者などを配置することもできます。</p>
-        <div class="row"><button class="btn btn-primary btn-lg" id="finish">残りを自動振り分けして終了</button></div>`;
-      $('#finish').addEventListener('click', finish);
+        <div class="row"><button class="btn btn-primary btn-lg" id="finish">残りを自動振り分けして終了</button></div>`}`;
+      $('#finish').addEventListener('click', () => finish(true));
+      $('#finishLottery')?.addEventListener('click', () => finish(false));
     });
   } else if (r.phase === 'finished') {
     el.innerHTML = `
       <div class="row">
         <button class="btn btn-primary" id="print">印刷</button>
         <button class="btn" id="csv">CSV 出力</button>
-        <span class="muted">席をクリックすると手動で修正できます（欠席者の名前を入力して配置することもできます）</span>
+        <span class="muted">${unit}をクリックすると手動で修正できます（欠席者の名前を入力して${survey ? '入れる' : '配置する'}こともできます）</span>
       </div>
       <div class="row">
-        <button class="btn" id="newDraw">新しい席替えを始める（固定席は維持）</button>
+        <button class="btn" id="newDraw">${survey ? '新しい調査を始める（固定メンバーは維持）' : '新しい席替えを始める（固定席は維持）'}</button>
         <button class="btn btn-danger" id="deleteRoom">この部屋を削除</button>
       </div>`;
     $('#print').onclick = () => window.print();
@@ -283,6 +338,14 @@ function renderControls() {
 
 function capacityText() {
   const r = S.room;
+  if (isSurvey()) {
+    const { slots, need, pendingCount } = surveyCapacitySummary(r.items, r.members, playerList());
+    const n = Object.keys(r.items || {}).length;
+    const warn = (g) => (need[g] > slots[g] ? ' ⚠ 枠が足りません' : '');
+    return `参加 ${playerList().length} 人（未所属 ${pendingCount} 人）／ ${n} 項目・空き枠 合計 ${slots.total}<br>
+      男子 ${need.M} 人（入れる枠 ${slots.M}）${warn('M')}　女子 ${need.F} 人（入れる枠 ${slots.F}）${warn('F')}
+      ${slots.total < pendingCount ? '<br>※ 枠が人数より少ないので、全員は所属できません（委員会などはこのままで問題ありません）' : ''}`;
+  }
   const settled = new Set(settledUids(r.assignments));
   const free = Object.keys(r.seatTypes).filter((s) => r.seatTypes[s] !== 'none' && !r.assignments?.[s]);
   const pending = playerList().filter((p) => !settled.has(p.uid));
@@ -328,8 +391,10 @@ function renderPlayers() {
   const list = playerList().sort((a, b) => (a.joinedAt?.seconds ?? 0) - (b.joinedAt?.seconds ?? 0));
   $('#playerCount').textContent = `${list.length} 人`;
   $('#playerList').innerHTML = list.map((p) => {
-    const status = seatOf[p.uid] ? seatLabel(seatOf[p.uid])
-      : r.phase === 'voting' ? (voted.has(p.uid) ? '送信済み' : '未送信') : '未確定';
+    const placed = isSurvey() ? (r.members?.[p.uid] ? itemName(r.members[p.uid]) : null)
+      : (seatOf[p.uid] ? seatLabel(seatOf[p.uid]) : null);
+    const status = placed
+      || (r.phase === 'voting' ? (voted.has(p.uid) ? '送信済み' : '未送信') : (isSurvey() ? '未所属' : '未確定'));
     return `<li>
       <span class="pname">${esc(p.name)}${p.absent ? ' <span class="muted">（欠席・先生が入力）</span>' : ''}</span>
       <button class="btn btn-sm gender-${p.gender}" data-gender="${p.uid}" title="クリックで男女を切り替え">${GENDER_LABEL[p.gender]}</button>
@@ -474,12 +539,19 @@ async function toggleGender(uid) {
 
 async function removePlayer(uid) {
   const p = S.players[uid];
-  const ok = await confirmModal('参加者を削除', `<b>${esc(p.name)}</b> さんを削除しますか？<br><small>確定済みの席も空席に戻ります。本人はもう一度参加できます。</small>`, '削除する');
+  const ok = await confirmModal('参加者を削除', `<b>${esc(p.name)}</b> さんを削除しますか？<br><small>確定済みの席・所属も外れます。本人はもう一度参加できます。</small>`, '削除する');
   if (!ok) return;
   const batch = writeBatch(S.db);
   const upd = {};
   for (const [s, u] of Object.entries(S.room.assignments || {})) {
     if (u === uid) { upd[`assignments.${s}`] = deleteField(); upd[`fixedSeats.${s}`] = deleteField(); }
+  }
+  if (S.room.members?.[uid]) {
+    const members = { ...S.room.members };
+    delete members[uid];
+    upd[`members.${uid}`] = deleteField();
+    upd[`fixedMembers.${uid}`] = deleteField();
+    upd.openItems = computeOpen(members, S.room.reservedItems);
   }
   if (Object.keys(upd).length) batch.update(roomRef(), upd);
   batch.delete(doc(roomRef(), 'players', uid));
@@ -489,10 +561,21 @@ async function removePlayer(uid) {
 // --- 進行 -------------------------------------------------------------------------
 
 async function startVoting() {
-  const ok = await confirmModal('投票を開始しますか？', `${capacityText()}<br><br><small>開始後は座席のレイアウトを変更できません。</small>`, '開始する', 'info');
+  const r = S.room;
+  if (isSurvey()) {
+    const items = sortedItems(r.items);
+    const bad = items.filter(([, it]) => !it.name?.trim() || itemCapacity(it) < 1);
+    if (!items.length || bad.length) {
+      return showModal({ title: '項目を確認してください', tone: 'error',
+        body: items.length ? '名前が空の項目か、定員が 0 の項目があります。' : '項目がありません。「＋ 項目を追加」で作ってください。' });
+    }
+  }
+  const ok = await confirmModal('投票を開始しますか？',
+    `${capacityText()}<br><br><small>開始後は${isSurvey() ? '項目と定員' : '座席のレイアウト'}を変更できません。</small>`, '開始する', 'info');
   if (!ok) return;
   await updateDoc(roomRef(), {
     phase: 'voting', round: 1, eligibleUids: [], reservedSeats: {}, votedCount: 0,
+    ...(isSurvey() ? { reservedItems: {}, openItems: computeOpen(r.members, {}) } : {}),
   }).catch(errorModal);
 }
 
@@ -514,26 +597,36 @@ async function tallyAndReveal({ stop = false } = {}) {
   try {
     // 先に締め切ってから集計する（集計中に票が増えないよう、ルールで投票を拒否させる）
     await updateDoc(roomRef(), { phase: 'locked' });
-    const { drawNo, round, assignments } = S.room;
+    const { drawNo, round, assignments, items, members } = S.room;
+    const survey = isSurvey();
     const qs = await getDocs(query(collection(roomRef(), 'votes'),
       where('drawNo', '==', drawNo), where('round', '==', round)));
-    const votes = qs.docs.map((d) => d.data())
-      .filter((v) => !assignments?.[v.seatId] && !settledUids(assignments).includes(v.uid))
-      .map((v) => ({ uid: v.uid, seatId: v.seatId }));
-    const { settled, conflicts } = tally(votes);
+    const raw = qs.docs.map((d) => d.data());
+    const votes = survey
+      ? raw.filter((v) => items?.[v.itemId] && !members?.[v.uid]).map((v) => ({ uid: v.uid, itemId: v.itemId }))
+      : raw.filter((v) => !assignments?.[v.seatId] && !settledUids(assignments).includes(v.uid))
+        .map((v) => ({ uid: v.uid, seatId: v.seatId }));
+    const { settled, conflicts } = survey ? surveyTally(votes, items, members, genderOf) : tally(votes);
 
     const batch = writeBatch(S.db);
     const goNext = !stop && nextAction({ round, maxRounds: S.room.maxRounds, conflicts }) === 'nextRound';
     const upd = goNext
       ? {
-        phase: 'voting', round: round + 1, ...nextRoundState(conflicts), votedCount: 0,
+        phase: 'voting', round: round + 1, votedCount: 0,
+        ...(survey ? surveyNextRoundState(conflicts) : nextRoundState(conflicts)),
         eligibleCount: conflicts.reduce((n, c) => n + c.uids.length, 0),
       }
-      : { phase: 'revealed', votedCount: votes.length, reservedSeats: {}, eligibleUids: [] };
-    for (const s of settled) upd[`assignments.${s.seatId}`] = s.uid;
+      : { phase: 'revealed', votedCount: votes.length, reservedSeats: {}, reservedItems: {}, eligibleUids: [] };
+    if (survey) {
+      const next = { ...members, ...Object.fromEntries(settled.map((x) => [x.uid, x.itemId])) };
+      upd.openItems = computeOpen(next, upd.reservedItems);
+      for (const x of settled) upd[`members.${x.uid}`] = x.itemId;
+    } else {
+      for (const x of settled) upd[`assignments.${x.seatId}`] = x.uid;
+    }
     batch.update(roomRef(), upd);
     batch.set(doc(roomRef(), 'rounds', roundDocId(drawNo, round)), {
-      kind: 'round', drawNo, round, votes, settled, conflicts, at: serverTimestamp(),
+      kind: 'round', mode: survey ? 'survey' : 'seat', drawNo, round, votes, settled, conflicts, at: serverTimestamp(),
     });
     await batch.commit();
   } catch (err) { errorModal(err); }
@@ -549,7 +642,8 @@ async function loadResult(round = S.room.round) {
   return resultCache[key] ?? null;
 }
 
-async function finish() {
+async function finish(fillAll = true) {
+  if (isSurvey()) return finishSurvey(fillAll);
   const r = S.room;
   const { assigned, unassigned } = autoAssign({
     players: playerList(), seatTypes: r.seatTypes, assignments: r.assignments,
@@ -572,6 +666,7 @@ async function finish() {
 
 function downloadCsv() {
   const r = S.room;
+  if (isSurvey()) return downloadSurveyCsv();
   const lines = [['列', '番', '名前', '性別', '固定']];
   for (let row = 1; row <= r.rows; row++) {
     for (let col = 1; col <= r.cols; col++) {
@@ -581,24 +676,32 @@ function downloadCsv() {
       lines.push([row, col, p?.name ?? '', p ? GENDER_LABEL[p.gender] : '', r.fixedSeats?.[id] ? '○' : '']);
     }
   }
+  saveCsv(lines, `${r.className}_座席表.csv`);
+}
+
+function saveCsv(lines, filename) {
   const csv = lines.map((l) => l.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' }));
-  a.download = `${r.className}_座席表.csv`;
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }));
+  a.download = filename;
   a.click();
   URL.revokeObjectURL(a.href);
 }
 
 async function newDraw() {
-  const ok = await confirmModal('新しい席替えを始める',
-    '固定席以外の配置をすべて空席に戻し、準備画面に戻ります。参加者はそのまま残ります。', '始める');
+  const survey = isSurvey();
+  const ok = await confirmModal(survey ? '新しい調査を始める' : '新しい席替えを始める', survey
+    ? '固定メンバー以外の所属をすべて外し、準備画面に戻ります。項目と参加者はそのまま残ります（準備画面で席替えに切り替えることもできます）。'
+    : '固定席以外の配置をすべて空席に戻し、準備画面に戻ります。参加者はそのまま残ります（準備画面で希望調査に切り替えることもできます）。', '始める');
   if (!ok) return;
   const r = S.room;
-  const assignments = Object.fromEntries(Object.entries(r.assignments || {}).filter(([s]) => r.fixedSeats?.[s]));
-  await updateDoc(roomRef(), {
-    phase: 'setup', drawNo: r.drawNo + 1, round: 0, assignments,
-    reservedSeats: {}, eligibleUids: [], votedCount: 0, eligibleCount: 0,
-  }).catch(errorModal);
+  const upd = {
+    phase: 'setup', drawNo: r.drawNo + 1, round: 0,
+    reservedSeats: {}, reservedItems: {}, eligibleUids: [], votedCount: 0, eligibleCount: 0,
+  };
+  if (survey) upd.members = Object.fromEntries(Object.entries(r.members || {}).filter(([u]) => r.fixedMembers?.[u]));
+  else upd.assignments = Object.fromEntries(Object.entries(r.assignments || {}).filter(([s]) => r.fixedSeats?.[s]));
+  await updateDoc(roomRef(), upd).catch(errorModal);
 }
 
 async function deleteRoom() {
@@ -619,6 +722,275 @@ async function deleteRoom() {
     await batch.commit();
     location.search = '';
   } catch (err) { errorModal(err); }
+}
+
+// --- 希望調査 ---------------------------------------------------------------------
+
+async function switchMode(mode) {
+  const r = S.room;
+  const upd = { mode };
+  // 希望調査の項目が無い古い部屋にも、必要な項目を用意する
+  for (const [k, v] of Object.entries(SURVEY_DEFAULTS)) if (r[k] === undefined) upd[k] = v;
+  await updateDoc(roomRef(), upd).catch(errorModal);
+}
+
+function surveySetupHtml() {
+  const r = S.room;
+  const rows = sortedItems(r.items).map(([id, it]) => `
+    <tr data-item="${id}">
+      <td><input type="text" data-f="name" maxlength="20" value="${esc(it.name)}" placeholder="項目名（例：学級代表）"></td>
+      <td><input type="number" data-f="M" min="0" max="40" value="${it.M || 0}"></td>
+      <td><input type="number" data-f="F" min="0" max="40" value="${it.F || 0}"></td>
+      <td><input type="number" data-f="any" min="0" max="40" value="${it.any || 0}"></td>
+      <td><button class="btn btn-sm btn-ghost" data-del="${id}" title="この項目を削除">✕</button></td>
+    </tr>`).join('');
+  return `
+    <div class="row">
+      <label>最大投票回数 <input type="number" id="maxRounds" min="1" max="10" value="${r.maxRounds}"></label>
+    </div>
+    <table class="items-editor">
+      <thead><tr><th>項目名</th><th>男子枠</th><th>女子枠</th><th>男女問わず</th><th></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5" class="muted">まだ項目がありません</td></tr>'}</tbody>
+    </table>
+    <div class="row">
+      <button class="btn" id="addItem">＋ 項目を追加</button>
+      <span class="muted">例：学級代表 → 男子1・女子1 ／ 教室清掃 → 男女問わず5</span>
+    </div>
+    <p class="muted">下の項目カードをクリックすると、あらかじめ決まっている人（欠席者も可）を固定メンバーとして入れられます。</p>`;
+}
+
+function bindSurveySetup() {
+  const el = $('#controls');
+  for (const input of el.querySelectorAll('[data-item] input')) {
+    input.onchange = () => {
+      const id = input.closest('[data-item]').dataset.item;
+      const f = input.dataset.f;
+      const value = f === 'name' ? input.value.trim().slice(0, 20) : clampInt(input.value, 0, 40);
+      updateDoc(roomRef(), { [`items.${id}.${f}`]: value }).catch(errorModal);
+    };
+  }
+  for (const b of el.querySelectorAll('[data-del]')) b.onclick = () => deleteItem(b.dataset.del);
+  $('#addItem').onclick = async () => {
+    const id = newItemId();
+    const no = Math.max(0, ...Object.values(S.room.items || {}).map((it) => it.no ?? 0)) + 1;
+    S.focusItem = id;
+    await updateDoc(roomRef(), { [`items.${id}`]: { name: '', M: 0, F: 0, any: 1, no } }).catch(errorModal);
+  };
+  if (S.focusItem) {
+    el.querySelector(`[data-item="${S.focusItem}"] input[data-f=name]`)?.focus();
+    S.focusItem = null;
+  }
+}
+
+async function deleteItem(id) {
+  const r = S.room;
+  const names = membersOf(r.members, id);
+  if (names.length || r.items[id]?.name) {
+    const ok = await confirmModal('項目を削除', `<b>${itemName(id) || '（名前なし）'}</b> を削除しますか？
+      ${names.length ? `<br><small>固定メンバー（${names.map(nameOf).join('、')}）も外れます。</small>` : ''}`, '削除する');
+    if (!ok) return;
+  }
+  const upd = { [`items.${id}`]: deleteField() };
+  for (const u of names) { upd[`members.${u}`] = deleteField(); upd[`fixedMembers.${u}`] = deleteField(); }
+  await updateDoc(roomRef(), upd).catch(errorModal);
+}
+
+function renderItems() {
+  const r = S.room;
+  const voting = r.phase === 'voting';
+  const votesByItem = {};
+  if (voting) for (const v of S.votes) (votesByItem[v.itemId] ||= []).push(v.uid);
+  // 今の票で締め切ったときに競合になる項目（教員向けの目安）
+  const preview = voting
+    ? new Set(surveyTally(S.votes.filter((v) => !r.members?.[v.uid]), r.items || {}, r.members, genderOf).conflicts.map((c) => c.itemId))
+    : new Set();
+  const clickable = ['setup', 'voting', 'revealed', 'finished'].includes(r.phase);
+  const items = sortedItems(r.items);
+  const board = $('#itemBoard');
+  board.innerHTML = items.map(([id, it]) => {
+    const mem = membersOf(r.members, id);
+    const free = freeSlots(it, mem.map(genderOf));
+    const total = free.M + free.F + free.any;
+    const cls = ['item'];
+    if (!total) cls.push('item-full');
+    const rivals = voting ? r.reservedItems?.[id] : null;
+    if (rivals) cls.push('item-reserved');
+    if (preview.has(id)) cls.push('item-conflict');
+    const gendered = it.M || it.F;
+    const v = votesByItem[id];
+    return `<button type="button" class="${cls.join(' ')}" data-open="${id}" ${clickable ? '' : 'disabled'}>
+      <span class="item-head"><span class="item-name">${esc(it.name) || '（名前なし）'}</span><span class="item-cap">${capacityLabel(it)}</span></span>
+      <span class="item-members">${mem.map((u) => `${nameOf(u)}${r.fixedMembers?.[u] ? '<small class="muted">（固定）</small>' : ''}`).join('、') || '<span class="muted">―</span>'}</span>
+      <span class="item-left no-print">${total ? `空き ${total}${gendered ? `（男子は${roomFor(free, 'M')}・女子は${roomFor(free, 'F')}まで）` : ''}` : '満員'}</span>
+      ${rivals ? `<span class="seat-tag no-print">⚔ 競合中：${rivals.map(nameOf).join('・')}</span>` : ''}
+      ${v ? `<span class="seat-votes no-print">希望：${v.map(nameOf).join('、')}</span>` : ''}
+    </button>`;
+  }).join('') || '<p class="muted">項目がありません</p>';
+  for (const b of board.querySelectorAll('[data-open]')) b.onclick = () => assignToItem(b.dataset.open);
+
+  // 未所属の人（終了後の確認・印刷用）
+  if (r.phase === 'finished') {
+    const left = playerList().filter((p) => !r.members?.[p.uid]);
+    if (left.length) board.insertAdjacentHTML('beforeend', `<div class="item item-full"><span class="item-name">未所属</span>
+      <span class="item-members">${left.map((p) => esc(p.name)).join('、')}</span></div>`);
+  }
+}
+
+/** 二人以上を入れたときに定員を超えるか */
+function overCapacity(item, genders) {
+  const n = (g) => genders.filter((x) => x === g).length;
+  return Math.max(0, n('M') - (item.M || 0)) + Math.max(0, n('F') - (item.F || 0)) > (item.any || 0);
+}
+
+/**
+ * 項目のメンバーを手動で変える。準備中は固定メンバー、それ以外（投票の途中を含む）は手動の確定。
+ * 競合中の項目では、競合した人を先頭に出す（じゃんけんの勝者を選んで確定できる）。
+ */
+async function assignToItem(id) {
+  const r = S.room;
+  const item = r.items?.[id];
+  if (!item) return;
+  const isSetup = r.phase === 'setup';
+  const voting = r.phase === 'voting';
+  const current = membersOf(r.members, id);
+  const rivals = voting ? (r.reservedItems?.[id] || []) : [];
+  const settled = settledSet();
+  const candidates = playerList().filter((p) => !settled.has(p.uid) && itemAccepts(item, p.gender));
+  const votersHere = voting ? S.votes.filter((v) => v.itemId === id).map((v) => v.uid) : [];
+  const check = (p, tag = '') => `<label class="pick"><input type="checkbox" data-add="${p.uid}">
+    ${esc(p.name)} <small class="muted">${GENDER_LABEL[p.gender]}${tag}</small></label>`;
+  const rivalList = candidates.filter((p) => rivals.includes(p.uid));
+  const others = candidates.filter((p) => !rivals.includes(p.uid))
+    .sort((a, b) => Number(votersHere.includes(b.uid)) - Number(votersHere.includes(a.uid)));
+  const defaultG = itemAccepts(item, 'M') ? 'M' : 'F';
+  const genderRadio = (g) => `<label><input type="radio" name="absentGender" value="${g}"
+      ${itemAccepts(item, g) ? '' : 'disabled'} ${g === defaultG ? 'checked' : ''}>${GENDER_LABEL[g]}</label>`;
+
+  const modal = showModal({
+    title: `${item.name || '（名前なし）'}（${capacityLabel(item)}）${rivals.length ? '・競合中' : ''}`,
+    body: `
+      <div class="pick-list">
+        <b>${isSetup ? '固定メンバー' : 'メンバー'}</b>
+        ${current.map((u) => `<label class="pick"><input type="checkbox" data-rm="${u}"> 外す：${nameOf(u)}
+          <small class="muted">${GENDER_LABEL[genderOf(u)] ?? ''}${r.fixedMembers?.[u] ? '・固定' : ''}</small></label>`).join('') || '<p class="muted">まだいません</p>'}
+        ${rivalList.length ? `<b>⚔ 競合した人（勝った人にチェック）</b>${rivalList.map((p) => check(p)).join('')}` : ''}
+        <b>${rivalList.length ? 'その他の未所属の生徒' : '入れる人を選ぶ'}</b>
+        ${others.map((p) => check(p, votersHere.includes(p.uid) ? '・この項目を希望' : '')).join('') || '<p class="muted">入れられる未所属の生徒はいません</p>'}
+      </div>
+      <details id="absentBox" style="margin-top:10px"><summary>＋ 欠席者の名前を入力して入れる</summary>
+        <div class="stack" style="margin-top:8px">
+          <input id="absentName" type="text" maxlength="20" placeholder="生徒の名前" autocomplete="off">
+          <div class="radio-row">${genderRadio('M')}${genderRadio('F')}</div>
+        </div>
+      </details>
+      ${rivals.length ? '<p class="muted">勝った人を選んで決定すると確定します。負けた人はそのまま別の項目に投票できます。</p>' : ''}
+      ${voting ? '<p class="muted">満員になった性別でこの項目を希望していた人の票は取り消され、選び直すよう本人の画面に表示されます。</p>' : ''}`,
+    buttons: [{ label: 'キャンセル', value: false }, { label: '決定', value: true, primary: true }],
+  });
+  if (!(await modal)) return;
+
+  const removed = [...document.querySelectorAll('[data-rm]:checked')].map((i) => i.dataset.rm);
+  const added = [...document.querySelectorAll('[data-add]:checked')].map((i) => i.dataset.add);
+  const absentName = $('#absentName').value.trim();
+  const absentGender = document.querySelector('input[name=absentGender]:checked')?.value;
+  if (absentName && !absentGender) {
+    await showModal({ title: '入力が足りません', body: '欠席者の性別を選んでください。', tone: 'error' });
+    return assignToItem(id);
+  }
+  const batch = writeBatch(S.db);
+  const genders = Object.fromEntries(Object.entries(S.players).map(([u, p]) => [u, p.gender]));
+  if (absentName) {
+    const uid = absentId();
+    batch.set(doc(roomRef(), 'players', uid), { name: absentName, gender: absentGender, absent: true, joinedAt: serverTimestamp() });
+    genders[uid] = absentGender;
+    added.push(uid);
+  }
+  if (!removed.length && !added.length) return;
+
+  const after = [...current.filter((u) => !removed.includes(u)), ...added];
+  if (overCapacity(item, after.map((u) => genders[u]))) {
+    const ok = await confirmModal('定員を超えます', `<b>${esc(item.name)}</b> の定員（${capacityLabel(item)}）を超えますが、このまま入れますか？`, '入れる');
+    if (!ok) return;
+  }
+
+  const members = { ...r.members };
+  const upd = {};
+  for (const u of removed) {
+    delete members[u];
+    upd[`members.${u}`] = deleteField();
+    upd[`fixedMembers.${u}`] = deleteField();
+  }
+  for (const u of added) {
+    members[u] = id;
+    upd[`members.${u}`] = id;
+    upd[`fixedMembers.${u}`] = isSetup ? true : deleteField();
+  }
+  if (voting) {
+    const gOf = (u) => genders[u];
+    // 外した人は選び直せるように投票資格を戻し、入れた人の資格と票は取り消す
+    const eligible = new Set(r.eligibleUids || []);
+    for (const u of added) eligible.delete(u);
+    if (r.round > 1) for (const u of removed) eligible.add(u);
+    upd.eligibleUids = [...eligible];
+    // 競合中の項目: 確定した人を除き、まだ入れる余地のある当事者だけを残す
+    const reservedItems = {};
+    for (const [it, uids] of Object.entries(r.reservedItems || {})) {
+      const free = freeSlots(r.items[it], membersOf(members, it).map(gOf));
+      const rest = uids.filter((u) => !members[u] && roomFor(free, gOf(u)) > 0);
+      if (rest.length) reservedItems[it] = rest;
+    }
+    upd.reservedItems = reservedItems;
+    upd.openItems = openItems(r.items, members, gOf, reservedItems);
+    const free = freeSlots(item, membersOf(members, id).map(gOf));
+    const cancel = new Set(S.votes.filter((v) => added.includes(v.uid)).map((v) => v.uid));
+    for (const v of S.votes) {
+      if (v.itemId === id && !members[v.uid] && roomFor(free, gOf(v.uid)) <= 0) cancel.add(v.uid);
+    }
+    for (const u of cancel) batch.delete(doc(roomRef(), 'votes', voteDocId(r.drawNo, r.round, u)));
+  }
+  batch.update(roomRef(), upd);
+  await batch.commit().catch(errorModal);
+}
+
+async function finishSurvey(fillAll) {
+  const r = S.room;
+  const res = await loadResult();
+  const conflicts = (res?.conflicts || []).filter((c) => r.items?.[c.itemId]);
+  const { assigned, unassigned } = surveyAutoAssign({
+    players: playerList(), items: r.items, members: r.members, conflicts, fillAll,
+  });
+  const lottery = assigned.filter((a) => a.by === 'lottery');
+  const random = assigned.filter((a) => a.by === 'random');
+  const body = [
+    lottery.length ? `競合した項目を抽選で決めます（${lottery.length} 人）。` : '',
+    fillAll ? `未所属の <b>${random.length + unassigned.length}</b> 人を、空き枠のある項目にランダムで入れます。` : '',
+    unassigned.length ? `<br>${fillAll ? '⚠ 空き枠がないため' : ''} <b>${unassigned.map(nameOf).join('、')}</b> は未所属のままになります（後で手動修正できます）。` : '',
+  ].join('') || '終了します。';
+  if (!(await confirmModal('希望調査を終了', body, '終了する', 'info'))) return;
+
+  const batch = writeBatch(S.db);
+  const upd = { phase: 'finished', reservedItems: {}, eligibleUids: [] };
+  for (const a of assigned) upd[`members.${a.uid}`] = a.itemId;
+  batch.update(roomRef(), upd);
+  batch.set(doc(roomRef(), 'rounds', roundDocId(r.drawNo, 'auto')), {
+    kind: 'auto', mode: 'survey', drawNo: r.drawNo, assigned, unassigned, at: serverTimestamp(),
+  });
+  await batch.commit().catch(errorModal);
+}
+
+function downloadSurveyCsv() {
+  const r = S.room;
+  const lines = [['項目', '枠', '名前', '性別', '固定']];
+  for (const [id, it] of sortedItems(r.items)) {
+    const mem = membersOf(r.members, id);
+    if (!mem.length) lines.push([it.name, capacityLabel(it), '', '', '']);
+    for (const u of mem) {
+      const p = S.players[u];
+      lines.push([it.name, capacityLabel(it), p?.name ?? '', p ? GENDER_LABEL[p.gender] : '', r.fixedMembers?.[u] ? '○' : '']);
+    }
+  }
+  for (const p of playerList().filter((x) => !r.members?.[x.uid])) lines.push(['（未所属）', '', p.name, GENDER_LABEL[p.gender], '']);
+  saveCsv(lines, `${r.className}_希望調査.csv`);
 }
 
 function showQr() {

@@ -41,8 +41,9 @@
       </div>
       <div id="banner" class="banner"></div>
       <div class="panel seat-area">
-        <div id="seatGrid"></div>
-        <div class="legend">
+        <div id="seatGrid" class="seat-only"></div>
+        <div id="itemBoard" class="item-board survey-only"></div>
+        <div class="legend seat-only">
           <span><i style="background:var(--seat-m)"></i>男子席</span>
           <span><i style="background:var(--seat-f)"></i>女子席</span>
           <span><i style="background:var(--seat-any)"></i>誰でも</span>
@@ -53,7 +54,7 @@
       </div>
       <div id="voteBar" class="vote-bar" hidden>
         <span>選択中：<b id="selectedLabel"></b></span>
-        <button id="submitVote" class="btn btn-primary btn-lg" disabled>この席で送信</button>
+        <button id="submitVote" class="btn btn-primary btn-lg" disabled>送信</button>
       </div>
     </section>
   </main>

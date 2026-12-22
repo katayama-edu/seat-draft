@@ -30,10 +30,15 @@
     <section id="roomsScreen" class="center panel" hidden>
       <h1>部屋一覧</h1>
       <ul id="roomList" class="room-list"></ul>
-      <form id="createRoom" class="row">
-        <input id="newClassName" type="text" placeholder="クラス名（例：2年3組）" maxlength="30" required style="flex:1">
+      <form id="createRoom" class="stack">
+        <input id="newClassName" type="text" placeholder="クラス名（例：2年3組）" maxlength="30" required>
+        <div class="radio-row">
+          <label><input type="radio" name="newMode" value="seat" checked>席替え</label>
+          <label><input type="radio" name="newMode" value="survey">希望調査（委員会・清掃など）</label>
+        </div>
         <button class="btn btn-primary">新しい部屋を作る</button>
       </form>
+      <p class="muted">同じ部屋で、準備中にいつでも「席替え」と「希望調査」を切り替えられます。</p>
       <p><button class="btn btn-ghost logout">ログアウト</button></p>
     </section>
 
@@ -54,9 +59,10 @@
           <div id="controls" class="panel no-print"></div>
           <div class="panel seat-area">
             <h2 class="print-title" id="printTitle">座席表</h2>
-            <label class="muted no-print"><input type="checkbox" id="flip"> 教卓側から見た向きで表示</label>
-            <div id="seatGrid"></div>
-            <p class="muted no-print">赤字＝このラウンドの投票先（生徒には結果発表まで見えません）</p>
+            <label class="muted no-print seat-only"><input type="checkbox" id="flip"> 教卓側から見た向きで表示</label>
+            <div id="seatGrid" class="seat-only"></div>
+            <div id="itemBoard" class="item-board survey-only"></div>
+            <p class="muted no-print" id="voteNote">赤字＝このラウンドの投票先（生徒には結果発表まで見えません）</p>
           </div>
         </div>
         <aside class="panel no-print">

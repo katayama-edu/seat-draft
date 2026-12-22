@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// 席替えドラフト会議 Security Rules
+// 席替えドラフト会議・希望調査 Security Rules
 //
 // - 教員: Google ログイン + admins/{uid} に登録されていること（登録は Firebase コンソールから手動）
 // - 生徒: 匿名ログイン。書き込めるのは「自分の参加登録」と「自分の 1 票」だけ
@@ -65,6 +65,7 @@ service cloud.firestore {
         allow read: if isRoomOwner(roomId)
           || (signedIn() && voteId.split('-')[2] == uid());
         allow create: if signedIn() && validVote(roomId, voteId);
+        allow create: if signedIn() && validSurveyVote(roomId, voteId);
         allow delete: if isRoomOwner(roomId);
         allow update: if false;
       }
@@ -76,21 +77,29 @@ service cloud.firestore {
       }
     }
 
-    function validVote(roomId, voteId) {
-      let r = roomData(roomId);
+    // 席替え・希望調査に共通する投票の条件
+    function baseVote(r, roomId, voteId) {
       let v = request.resource.data;
-      let me = get(/databases/$(database)/documents/rooms/$(roomId)/players/$(uid())).data;
-      return v.keys().hasOnly(['uid', 'drawNo', 'round', 'seatId', 'createdAt'])
-        && r.phase == 'voting'
+      return r.phase == 'voting'
         && v.uid == uid()
         && v.drawNo == r.drawNo
         && v.round == r.round
         && v.createdAt == request.time
         && voteId == string(r.drawNo) + '-' + string(r.round) + '-' + uid()
         && exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(uid()))
+        && (r.round == 1 || uid() in r.eligibleUids);
+    }
+
+    // 席替え（mode が無い古い部屋も席替えとして扱う）
+    function validVote(roomId, voteId) {
+      let r = roomData(roomId);
+      let v = request.resource.data;
+      let me = get(/databases/$(database)/documents/rooms/$(roomId)/players/$(uid())).data;
+      return v.keys().hasOnly(['uid', 'drawNo', 'round', 'seatId', 'createdAt'])
+        && r.get('mode', 'seat') == 'seat'
+        && baseVote(r, roomId, voteId)
         // 投票資格: 1 回目は未確定の参加者全員、2 回目以降は競合した人だけ
         && !(uid() in r.assignments.values())
-        && (r.round == 1 || uid() in r.eligibleUids)
         // 座席: 存在する・空席・性別が合う
         && v.seatId is string
         && v.seatId in r.seatTypes
@@ -98,6 +107,22 @@ service cloud.firestore {
         && (r.seatTypes[v.seatId] == 'any' || r.seatTypes[v.seatId] == me.gender)
         // 競合席は、その席で競合した人だけが投票できる
         && (!(v.seatId in r.reservedSeats) || uid() in r.reservedSeats[v.seatId]);
+    }
+
+    // 希望調査。項目ごとの空き枠は教員が openItems（性別ごとの受付中の項目）に反映する
+    function validSurveyVote(roomId, voteId) {
+      let r = roomData(roomId);
+      let v = request.resource.data;
+      let me = get(/databases/$(database)/documents/rooms/$(roomId)/players/$(uid())).data;
+      return v.keys().hasOnly(['uid', 'drawNo', 'round', 'itemId', 'createdAt'])
+        && r.get('mode', 'seat') == 'survey'
+        && baseVote(r, roomId, voteId)
+        && !(uid() in r.get('members', {}))
+        && v.itemId is string
+        && v.itemId in r.items
+        // 競合中の項目は当事者だけ、それ以外は自分の性別で受付中の項目だけ
+        && (uid() in r.get('reservedItems', {}).get(v.itemId, [])
+          || v.itemId in r.get('openItems', {}).get(me.gender, []));
     }
   }
 }

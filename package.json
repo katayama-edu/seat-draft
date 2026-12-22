@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "scripts": {
     "build": "esbuild src/student.js src/admin.js --bundle --splitting --minify --format=esm --target=es2020 --outdir=public/js",
-    "test": "node --test tests/draft.test.mjs && firebase emulators:exec --only firestore \"node --test tests/rules.test.mjs\"",
+    "test": "node --test tests/draft.test.mjs tests/survey.test.mjs && firebase emulators:exec --only firestore \"node --test tests/rules.test.mjs\"",
     "dev": "npm run build && firebase emulators:start --only auth,firestore,hosting",
     "deploy": "npm run build && npm test && firebase deploy --only hosting,firestore"
   },

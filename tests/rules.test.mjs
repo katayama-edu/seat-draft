@@ -213,3 +213,59 @@ test('生徒が自分の登録に absent を付けることはできない', asy
   await assertFails(setDoc(doc(db('newkid'), 'rooms', ROOM, 'players', 'newkid'),
     { name: 'x', gender: 'M', absent: true, joinedAt: serverTimestamp() }));
 });
+
+// --- 希望調査 -----------------------------------------------------------------
+
+const surveyRoom = {
+  mode: 'survey',
+  items: {
+    rep: { name: '学級代表', M: 1, F: 1, any: 0, no: 1 },
+    clean: { name: '教室清掃', M: 0, F: 0, any: 5, no: 2 },
+  },
+  members: {},
+  reservedItems: {},
+  openItems: { M: ['rep', 'clean'], F: ['rep', 'clean'] },
+};
+const wish = (uid, itemId, { round = 1, extra = {} } = {}) =>
+  setDoc(doc(db(uid), 'rooms', ROOM, 'votes', `1-${round}-${uid}`), {
+    uid, drawNo: 1, round, itemId, createdAt: serverTimestamp(), ...extra,
+  });
+
+test('希望調査: 受付中の項目に希望を出せる', async () => {
+  await seed(surveyRoom);
+  await assertSucceeds(wish('boy', 'rep'));
+  await assertSucceeds(wish('girl', 'clean'));
+});
+
+test('希望調査: 自分の性別で受付が終わった項目・存在しない項目には出せない', async () => {
+  await seed({ ...surveyRoom, members: { girl2: 'rep' }, openItems: { M: ['rep', 'clean'], F: ['clean'] } });
+  await assertFails(wish('girl', 'rep'));
+  await assertFails(wish('boy', 'nothing'));
+});
+
+test('希望調査: 席替え形式の票や、席替えの部屋への希望は拒否', async () => {
+  await seed(surveyRoom);
+  await assertFails(vote('boy', 'r1c1'));
+  await seed();
+  await assertFails(wish('boy', 'rep'));
+});
+
+test('希望調査: 所属が決まった人は出せない', async () => {
+  await seed({ ...surveyRoom, members: { boy: 'clean' } });
+  await assertFails(wish('boy', 'rep'));
+});
+
+test('希望調査: 2 回目は競合した人だけ。競合中の項目は当事者だけ', async () => {
+  await seed({
+    ...surveyRoom, round: 2, eligibleUids: ['boy', 'boy2'],
+    reservedItems: { rep: ['boy', 'boy2'] }, openItems: { M: ['clean'], F: ['rep', 'clean'] },
+  });
+  await assertSucceeds(wish('boy', 'rep', { round: 2 }));      // 勝者は同じ項目へ
+  await assertSucceeds(wish('boy2', 'clean', { round: 2 }));   // 敗者は別の項目へ
+  await assertFails(wish('girl', 'rep', { round: 2 }));        // 競合していない
+});
+
+test('希望調査: 余計な項目付きの票は拒否', async () => {
+  await seed(surveyRoom);
+  await assertFails(wish('boy', 'rep', { extra: { seatId: 'r1c1' } }));
+});

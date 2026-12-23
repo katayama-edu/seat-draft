@@ -86,8 +86,13 @@ async function listRooms() {
   const rooms = qs.docs.map((d) => ({ id: d.id, ...d.data() }))
     .sort((a, b) => (b.createdAt?.seconds ?? 0) - (a.createdAt?.seconds ?? 0));
   $('#roomList').innerHTML = rooms.length
-    ? rooms.map((r) => `<li><a href="?room=${r.id}"><b>${esc(r.className)}</b><span class="muted">${MODE_LABEL[r.mode || 'seat']}・コード ${r.id}・${phaseLabel(r.phase)}</span></a></li>`).join('')
+    ? rooms.map((r) => `<li><a href="?room=${r.id}"><b>${esc(r.className)}</b><span class="muted">${MODE_LABEL[r.mode || 'seat']}・コード ${r.id}・${phaseLabel(r.phase)}</span></a>
+        <button class="btn btn-sm btn-danger" data-delete-room="${r.id}" title="この部屋を削除">削除</button></li>`).join('')
     : '<li class="muted">まだ部屋がありません</li>';
+  for (const b of document.querySelectorAll('[data-delete-room]')) {
+    const room = rooms.find((x) => x.id === b.dataset.deleteRoom);
+    b.onclick = async () => { if (await deleteRoom(room.id, room.className)) listRooms(); };
+  }
 }
 
 const SURVEY_DEFAULTS = {
@@ -332,7 +337,7 @@ function renderControls() {
     $('#print').onclick = () => window.print();
     $('#csv').onclick = downloadCsv;
     $('#newDraw').onclick = newDraw;
-    $('#deleteRoom').onclick = deleteRoom;
+    $('#deleteRoom').onclick = () => deleteRoom();
   }
 }
 
@@ -704,13 +709,16 @@ async function newDraw() {
   await updateDoc(roomRef(), upd).catch(errorModal);
 }
 
-async function deleteRoom() {
-  const ok = await confirmModal('部屋を削除', '参加者の名前・投票・結果をすべて削除します。元に戻せません。<br>先に印刷や CSV 出力を済ませてください。', '削除する', 'error');
-  if (!ok) return;
+/** 部屋と、その参加者・投票・結果をすべて削除する。削除したら true */
+async function deleteRoom(roomId = S.roomId, className = S.room?.className) {
+  const ok = await confirmModal('部屋を削除', `<b>${esc(className)}</b>（コード ${roomId}）を削除しますか？<br>
+    参加者の名前・投票・結果をすべて削除します。元に戻せません。<br>先に印刷や CSV 出力を済ませてください。`, '削除する', 'error');
+  if (!ok) return false;
+  const inRoom = roomId === S.roomId && S.room;
   try {
-    leaveRoom();
+    if (inRoom) leaveRoom();
     for (const sub of ['votes', 'rounds', 'players']) {
-      const qs = await getDocs(collection(doc(S.db, 'rooms', S.roomId), sub));
+      const qs = await getDocs(collection(doc(S.db, 'rooms', roomId), sub));
       for (let i = 0; i < qs.docs.length; i += 400) {
         const batch = writeBatch(S.db);
         for (const d of qs.docs.slice(i, i + 400)) batch.delete(d.ref);
@@ -718,10 +726,11 @@ async function deleteRoom() {
       }
     }
     const batch = writeBatch(S.db);
-    batch.delete(doc(S.db, 'rooms', S.roomId));
+    batch.delete(doc(S.db, 'rooms', roomId));
     await batch.commit();
-    location.search = '';
-  } catch (err) { errorModal(err); }
+    if (inRoom) location.search = '';
+    return true;
+  } catch (err) { errorModal(err); return false; }
 }
 
 // --- 希望調査 ---------------------------------------------------------------------

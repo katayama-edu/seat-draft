@@ -50,3 +50,18 @@ jobs:
       - name: Deploy to Firebase
         if: steps.check.outputs.ok == 'true'
         run: npx firebase deploy --only hosting,firestore --project prod --non-interactive
+
+      # 覚えやすい URL（setup-site.yml で作ったサイト）にも同じ画面を出す
+      - name: Deploy to extra sites
+        if: steps.check.outputs.ok == 'true'
+        env:
+          EXTRA_SITES: katayama-class
+        run: |
+          set -euo pipefail
+          cp firebase.json /tmp/firebase.json.orig
+          for site in $EXTRA_SITES; do
+            jq --arg s "$site" '.hosting.site = $s' /tmp/firebase.json.orig > firebase.json
+            npx firebase deploy --only hosting --project prod --non-interactive
+            echo "::notice::✅ https://$site.web.app/ にデプロイしました"
+          done
+          cp /tmp/firebase.json.orig firebase.json

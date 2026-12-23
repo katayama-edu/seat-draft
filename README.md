@@ -4,6 +4,7 @@
 
 - 生徒用: `https://<プロジェクトID>.web.app/`（参加コードか QR で入る）
 - 教員用: `https://<プロジェクトID>.web.app/admin.html`（Google ログイン＋事前登録が必要。生徒画面にリンクはありません）
+- 覚えやすい URL を追加するには、Actions の「Setup site」をサイト名を入れて実行し、`deploy.yml` の `EXTRA_SITES` にその名前を足します（今は `katayama-class` → `https://katayama-class.web.app/`）。
 
 仕様の詳細は [SPEC.md](SPEC.md) を参照してください。
 

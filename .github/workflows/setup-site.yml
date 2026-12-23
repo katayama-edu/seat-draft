@@ -1,0 +1,68 @@
+name: Setup site
+
+# 覚えやすい URL（https://<サイト名>.web.app/）を追加する。
+# 1. Firebase Hosting にサイトを作る（世界中でまだ使われていない名前に限る）
+# 2. その URL で先生の Google ログインが使えるよう、Authentication の承認済みドメインに追加する
+# デプロイは deploy.yml が、ここで作ったサイト（EXTRA_SITES）にも行う。
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: サイト名（英小文字・数字・ハイフン。例 katayama-class）
+        required: true
+        type: string
+
+concurrency: setup-site
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate input
+        env:
+          SITE: ${{ inputs.site }}
+        run: |
+          if ! printf '%s' "$SITE" | grep -Eq '^[a-z0-9]([a-z0-9-]{4,28})[a-z0-9]$'; then
+            echo "::error::サイト名は英小文字・数字・ハイフンで 6〜30 文字にしてください"
+            exit 1
+          fi
+          echo "PROJECT=$(jq -r .projects.prod .firebaserc)" >> "$GITHUB_ENV"
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+
+      - name: Create site and authorize domains
+        env:
+          SITE: ${{ inputs.site }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(gcloud auth print-access-token)
+          echo "::add-mask::$TOKEN"
+          api() { curl -sS -o /tmp/res.json -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H "x-goog-user-project: $PROJECT" "$@"; }
+          msg() { jq -r '.error.message // empty' /tmp/res.json | head -c 300; }
+
+          # 1. サイト
+          code=$(api "https://firebasehosting.googleapis.com/v1beta1/projects/$PROJECT/sites/$SITE")
+          if [ "$code" = 200 ]; then
+            echo "::notice::サイト $SITE はこのプロジェクトにすでにあります"
+          else
+            code=$(api -X POST -H 'Content-Type: application/json' -d '{}' \
+              "https://firebasehosting.googleapis.com/v1beta1/projects/$PROJECT/sites?siteId=$SITE")
+            case "$code" in
+              200) echo "::notice::✅ サイトを作りました: https://$SITE.web.app/" ;;
+              *) echo "::error::サイトを作れませんでした（HTTP $code）: $(msg)"; exit 1 ;;
+            esac
+          fi
+
+          # 2. 承認済みドメイン
+          CFG="https://identitytoolkit.googleapis.com/admin/v2/projects/$PROJECT/config"
+          code=$(api "$CFG")
+          [ "$code" = 200 ] || { echo "::error::Authentication の設定を読めませんでした（HTTP $code）: $(msg)"; exit 1; }
+          body=$(jq -c --arg a "$SITE.web.app" --arg b "$SITE.firebaseapp.com" \
+            '{authorizedDomains: ((.authorizedDomains // []) + [$a, $b] | unique)}' /tmp/res.json)
+          code=$(api -X PATCH -H 'Content-Type: application/json' -d "$body" "$CFG?updateMask=authorizedDomains")
+          [ "$code" = 200 ] || { echo "::error::承認済みドメインを追加できませんでした（HTTP $code）: $(msg)"; exit 1; }
+          echo "::notice::✅ 承認済みドメイン: $(jq -r '.authorizedDomains | join(", ")' /tmp/res.json)"
